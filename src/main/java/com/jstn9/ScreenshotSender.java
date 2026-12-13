@@ -12,88 +12,136 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.net.URI;
-import java.net.URISyntaxException;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.util.Arrays;
-import java.util.Comparator;
+import java.time.Duration;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
 public class ScreenshotSender implements ClientModInitializer {
 	public static final String MOD_ID = "screenshot-sender";
 	public static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
 
+	private static final long SCREENSHOT_WAIT_TIMEOUT_MS = 8_000L;
+	private static final long SCREENSHOT_POLL_INTERVAL_MS = 100L;
+	private static final long MTIME_SKEW_TOLERANCE_MS = 1_500L;
+	private static final int MIN_PNG_SIZE_BYTES = 33;
+
+	private static final byte[] PNG_SIGNATURE = {
+			(byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A
+	};
+	private static final byte[] PNG_IEND_CHUNK = {
+			0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, (byte) 0xAE, 0x42, 0x60, (byte) 0x82
+	};
+
+	private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
+			.connectTimeout(Duration.ofSeconds(10))
+			.build();
+
+	private static final int MAX_TRACKED_FILES = 256;
+	private final Set<String> processedFiles = Collections.synchronizedSet(
+			Collections.newSetFromMap(new LinkedHashMap<>(MAX_TRACKED_FILES + 1, 0.75f, false) {
+				@Override
+				protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+					return size() > MAX_TRACKED_FILES;
+				}
+			})
+	);
+
 	private boolean wasF2PressedLastTick = false;
+
+	private record ReadyScreenshot(File file, byte[] bytes) {
+	}
 
 	@Override
 	public void onInitializeClient() {
-		LOGGER.info("Mod initialized");
+		LOGGER.info("Discord Screenshot Sender initialized");
 
 		ClientTickEvents.END_CLIENT_TICK.register(client -> {
+			if (client.getWindow() == null) {
+				return;
+			}
+
 			boolean isF2Pressed = GLFW.glfwGetKey(
-					MinecraftClient.getInstance().getWindow().getHandle(),
+					client.getWindow().getHandle(),
 					GLFW.GLFW_KEY_F2
 			) == GLFW.GLFW_PRESS;
 
 			if (isF2Pressed && !wasF2PressedLastTick) {
-				LOGGER.info("F2 pressed. Waiting for Minecraft to create screenshot...");
+				LOGGER.debug("F2 pressed. Waiting for Minecraft to finish writing screenshot...");
 
-				File screenshotDir = new File(MinecraftClient.getInstance().runDirectory, "screenshots");
-				long timestamp = System.currentTimeMillis();
+				File screenshotDir = new File(client.runDirectory, "screenshots");
+				String playerName = client.getSession().getUsername();
+				long triggerTime = System.currentTimeMillis();
 
-				CompletableFuture.runAsync(() -> {
-					File screenshot = waitForScreenshotFile(screenshotDir, timestamp);
-
-					if (screenshot == null) {
-						LOGGER.warn("Timed out waiting for screenshot file after F2 press");
-						return;
-					}
-
-					if (!isValidScreenshotFile(screenshot)) {
-						LOGGER.warn("Screenshot file is invalid even after it appeared: {}", screenshot.getPath());
-						return;
-					}
-
-					ScreenshotSenderConfig config = ScreenshotSenderConfig.getInstance();
-
-					if (sendScreenshotToDiscord(screenshot)) {
-						if (config.isDeleteScreenshotAfterSending()) {
-							deleteScreenshot(screenshot);
-						}
-					}
-				});
+				CompletableFuture.runAsync(() -> handleScreenshotAsync(screenshotDir, playerName, triggerTime));
 			}
 
 			wasF2PressedLastTick = isF2Pressed;
 		});
 	}
 
-	private File waitForScreenshotFile(File screenshotDir, long timestamp) {
-		long deadline = System.currentTimeMillis() + (long) 5000;
-		File lastScreenshot;
-		long lastSize = -1L;
+	private void handleScreenshotAsync(File screenshotDir, String playerName, long triggerTime) {
+		ScreenshotSenderConfig config = ScreenshotSenderConfig.getInstance();
+		String webhookUrl = config.getDiscordTokenURL().trim();
+
+		if (webhookUrl.isEmpty()) {
+			notifyPlayer("error.screenshot_sender.missing_token");
+			LOGGER.warn("Discord webhook URL is empty. Cannot send screenshot.");
+			return;
+		}
+
+		URI webhookUri = parseWebhookUri(webhookUrl);
+		if (webhookUri == null) {
+			notifyPlayer("error.screenshot_sender.invalid_token");
+			LOGGER.warn("Discord webhook URL is invalid.");
+			return;
+		}
+
+		ReadyScreenshot ready = waitForCompletedScreenshot(screenshotDir, triggerTime);
+		if (ready == null) {
+			LOGGER.warn("Timed out waiting for completed screenshot PNG in {}", screenshotDir.getPath());
+			return;
+		}
+
+		if (sendFileToDiscord(webhookUri, playerName, ready)) {
+			if (config.isDeleteScreenshotAfterSending()) {
+				deleteScreenshot(ready.file());
+			}
+		}
+	}
+
+	private ReadyScreenshot waitForCompletedScreenshot(File screenshotDir, long triggerTime) {
+		long deadline = System.currentTimeMillis() + SCREENSHOT_WAIT_TIMEOUT_MS;
+		long minModifiedTime = triggerTime - MTIME_SKEW_TOLERANCE_MS;
 
 		while (System.currentTimeMillis() < deadline) {
-			lastScreenshot = getLastScreenshotAfterTimestamp(screenshotDir, timestamp);
+			File candidate = findNewestUnprocessedPng(screenshotDir, minModifiedTime);
 
-			if (lastScreenshot != null && lastScreenshot.exists()) {
-				long size = lastScreenshot.length();
-
-				if (size > 0) {
-					if (size == lastSize) {
-						LOGGER.info("Screenshot file is stable: {} ({} bytes)", lastScreenshot.getName(), size);
-						return lastScreenshot;
+			if (candidate != null && candidate.isFile()) {
+				try {
+					byte[] bytes = Files.readAllBytes(candidate.toPath());
+					if (isCompletePng(bytes)) {
+						if (processedFiles.add(candidate.getName())) {
+							LOGGER.info("Screenshot ready: {} ({} bytes)", candidate.getName(), bytes.length);
+							return new ReadyScreenshot(candidate, bytes);
+						}
 					}
-
-					LOGGER.debug("Screenshot file is still growing: {} ({} bytes)", lastScreenshot.getName(), size);
-					lastSize = size;
+				} catch (IOException e) {
+					LOGGER.debug("Screenshot file not readable yet: {}", candidate.getName(), e);
 				}
 			}
 
 			try {
-				Thread.sleep(150);
+				Thread.sleep(SCREENSHOT_POLL_INTERVAL_MS);
 			} catch (InterruptedException e) {
 				Thread.currentThread().interrupt();
 				LOGGER.warn("Interrupted while waiting for screenshot file", e);
@@ -101,174 +149,134 @@ public class ScreenshotSender implements ClientModInitializer {
 			}
 		}
 
-		LOGGER.warn("Timeout while waiting for screenshot file in directory: {}", screenshotDir.getPath());
 		return null;
 	}
 
-
-	private File getLastScreenshotAfterTimestamp(File screenshotDir, long timestamp) {
+	private File findNewestUnprocessedPng(File screenshotDir, long minModifiedTime) {
 		File[] screenshots = screenshotDir.listFiles((dir, name) ->
-			name.endsWith(".png") && new File(dir, name).lastModified() >= timestamp);
+				name.endsWith(".png") && !processedFiles.contains(name));
 
-		if (screenshots != null && screenshots.length > 0) {
-			Arrays.sort(screenshots, Comparator.comparingLong(File::lastModified));
-			return screenshots[screenshots.length - 1];
+		if (screenshots == null || screenshots.length == 0) {
+			return null;
 		}
-		return null;
+
+		File newest = null;
+		long newestModified = Long.MIN_VALUE;
+		for (File file : screenshots) {
+			long modified = file.lastModified();
+			if (modified >= minModifiedTime && modified >= newestModified) {
+				newest = file;
+				newestModified = modified;
+			}
+		}
+		return newest;
 	}
 
-	private boolean isValidScreenshotFile(File screenshot) {
-		if (!screenshot.exists()) {
-			LOGGER.warn("Screenshot file does not exist: {}", screenshot.getPath());
+	private static boolean isCompletePng(byte[] data) {
+		if (data == null || data.length < MIN_PNG_SIZE_BYTES) {
 			return false;
 		}
-
-		long fileSize = screenshot.length();
-		if (fileSize == 0) {
-			LOGGER.warn("Screenshot file is empty (0 bytes): {}", screenshot.getPath());
-			return false;
-		}
-
-		if (fileSize < 1024) {
-			LOGGER.warn("Screenshot file is suspiciously small ({} bytes): {}", fileSize, screenshot.getPath());
-			return false;
-		}
-
-		try {
-			byte[] fileBytes = Files.readAllBytes(screenshot.toPath());
-			if (fileBytes.length == 0) {
-				LOGGER.warn("Screenshot file read as 0 bytes: {}", screenshot.getPath());
+		for (int i = 0; i < PNG_SIGNATURE.length; i++) {
+			if (data[i] != PNG_SIGNATURE[i]) {
 				return false;
 			}
-
-			if (fileBytes.length < 8 ||
-				fileBytes[0] != (byte) 0x89 || fileBytes[1] != 0x50 ||
-				fileBytes[2] != 0x4E || fileBytes[3] != 0x47) {
-				LOGGER.warn("Screenshot file is not a valid PNG: {}", screenshot.getPath());
+		}
+		int footerOffset = data.length - PNG_IEND_CHUNK.length;
+		for (int i = 0; i < PNG_IEND_CHUNK.length; i++) {
+			if (data[footerOffset + i] != PNG_IEND_CHUNK[i]) {
 				return false;
 			}
-
-		} catch (IOException e) {
-			LOGGER.error("Error reading screenshot file: {}", screenshot.getPath(), e);
-			return false;
 		}
-
-		LOGGER.info("Screenshot file is valid: {} ({} bytes)", screenshot.getPath(), fileSize);
 		return true;
 	}
 
-	private boolean sendScreenshotToDiscord(File screenshot) {
-		ScreenshotSenderConfig config = ScreenshotSenderConfig.getInstance();
-		if (config.getDiscordTokenURL() == null || config.getDiscordTokenURL().isEmpty()) {
-			MinecraftClient.getInstance().execute(() -> {
-				MinecraftClient mcClient = MinecraftClient.getInstance();
-				if (mcClient.player != null) {
-					mcClient.player.sendMessage(Text.translatable("error.screenshot_sender.missing_token"), false);
-				}
-			});
-			LOGGER.error("Discord token URL is empty. Cannot send screenshot.");
+	private static URI parseWebhookUri(String webhookUrl) {
+		try {
+			URI uri = URI.create(webhookUrl);
+			String scheme = uri.getScheme();
+			if (scheme == null || (!scheme.equalsIgnoreCase("https") && !scheme.equalsIgnoreCase("http"))) {
+				return null;
+			}
+			if (uri.getHost() == null || uri.getHost().isBlank()) {
+				return null;
+			}
+			return uri;
+		} catch (IllegalArgumentException e) {
+			return null;
+		}
+	}
+
+	private boolean sendFileToDiscord(URI webhookUri, String playerName, ReadyScreenshot screenshot) {
+		try {
+			String encodedName = URLEncoder.encode(playerName, StandardCharsets.UTF_8);
+			String avatarUrl = "https://mineskin.eu/helm/" + encodedName + "/100.png";
+			String safeFileName = screenshot.file().getName().replace("\"", "_");
+			String boundary = "----DiscordScreenshotSender-" + UUID.randomUUID();
+
+			ByteArrayOutputStream outputStream = new ByteArrayOutputStream(screenshot.bytes().length + 512);
+			writeFormField(outputStream, boundary, "username", playerName);
+			writeFormField(outputStream, boundary, "avatar_url", avatarUrl);
+
+			outputStream.write(("--" + boundary + "\r\n").getBytes(StandardCharsets.UTF_8));
+			outputStream.write(("Content-Disposition: form-data; name=\"files[0]\"; filename=\"" + safeFileName + "\"\r\n")
+					.getBytes(StandardCharsets.UTF_8));
+			outputStream.write("Content-Type: image/png\r\n\r\n".getBytes(StandardCharsets.UTF_8));
+			outputStream.write(screenshot.bytes());
+			outputStream.write(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
+
+			HttpRequest request = HttpRequest.newBuilder()
+					.uri(webhookUri)
+					.timeout(Duration.ofSeconds(30))
+					.header("Content-Type", "multipart/form-data; boundary=" + boundary)
+					.POST(HttpRequest.BodyPublishers.ofByteArray(outputStream.toByteArray()))
+					.build();
+
+			HttpResponse<String> response = HTTP_CLIENT.send(request, HttpResponse.BodyHandlers.ofString());
+
+			if (response.statusCode() >= 200 && response.statusCode() < 300) {
+				notifyPlayer("success.screenshot_sender.screenshot_sent");
+				return true;
+			}
+
+			LOGGER.error("Discord webhook returned HTTP status {}", response.statusCode());
+			notifyPlayer("error.screenshot_sender.invalid_token");
+			return false;
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			LOGGER.error("Interrupted while sending screenshot to Discord", e);
+			notifyPlayer("error.screenshot_sender.invalid_token");
+			return false;
+		} catch (IOException e) {
+			LOGGER.error("Failed to send screenshot to Discord", e);
+			notifyPlayer("error.screenshot_sender.invalid_token");
 			return false;
 		}
-		return sendFileToDiscord(screenshot);
+	}
+
+	private static void writeFormField(ByteArrayOutputStream out, String boundary, String name, String value) throws IOException {
+		out.write(("--" + boundary + "\r\n").getBytes(StandardCharsets.UTF_8));
+		out.write(("Content-Disposition: form-data; name=\"" + name + "\"\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+		out.write((value + "\r\n").getBytes(StandardCharsets.UTF_8));
+	}
+
+	private static void notifyPlayer(String translationKey) {
+		MinecraftClient.getInstance().execute(() -> {
+			MinecraftClient mcClient = MinecraftClient.getInstance();
+			if (mcClient.player != null) {
+				mcClient.player.sendMessage(Text.translatable(translationKey), false);
+			}
+		});
 	}
 
 	private void deleteScreenshot(File screenshot) {
 		try {
-			if (screenshot.exists() && screenshot.delete()) {
+			if (Files.deleteIfExists(screenshot.toPath())) {
 				LOGGER.info("Screenshot deleted successfully: {}", screenshot.getName());
 			} else {
-				LOGGER.error("Failed to delete screenshot: {}", screenshot.getName());
+				LOGGER.warn("Screenshot file was already missing when trying to delete: {}", screenshot.getName());
 			}
-		} catch (Exception e) {
+		} catch (IOException e) {
 			LOGGER.error("Error deleting screenshot: {}", screenshot.getName(), e);
-		}
-	}
-
-	private boolean sendFileToDiscord(File file) {
-		ScreenshotSenderConfig config = ScreenshotSenderConfig.getInstance();
-		String webhookUrl = config.getDiscordTokenURL();
-
-		try {
-			URI uri = URI.create(webhookUrl);
-			if (uri.getScheme() == null) {
-				MinecraftClient.getInstance().execute(() -> {
-					MinecraftClient mcClient = MinecraftClient.getInstance();
-					if (mcClient.player != null) {
-						mcClient.player.sendMessage(Text.translatable("error.screenshot_sender.invalid_token"), false);
-					}
-				});
-				return false;
-			}
-		} catch (IllegalArgumentException e) {
-			MinecraftClient.getInstance().execute(() -> {
-				MinecraftClient mcClient = MinecraftClient.getInstance();
-				if (mcClient.player != null) {
-					mcClient.player.sendMessage(Text.translatable("error.screenshot_sender.invalid_token"), false);
-				}
-			});
-			return false;
-		}
-
-		try {
-			String playerName = MinecraftClient.getInstance().getSession().getUsername();
-			String avatarUrl = "https://mineskin.eu/helm/" + playerName + "/100.png";
-
-			byte[] fileBytes = Files.readAllBytes(file.toPath());
-
-			if (fileBytes.length == 0) {
-				LOGGER.error("File bytes are empty when trying to send to Discord");
-				return false;
-			}
-
-			String boundary = "Boundary-" + System.currentTimeMillis();
-			ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
-
-			outputStream.write(("--" + boundary + "\r\n").getBytes());
-			outputStream.write(("Content-Disposition: form-data; name=\"username\"\r\n\r\n").getBytes());
-			outputStream.write((playerName + "\r\n").getBytes());
-
-			outputStream.write(("--" + boundary + "\r\n").getBytes());
-			outputStream.write(("Content-Disposition: form-data; name=\"avatar_url\"\r\n\r\n").getBytes());
-			outputStream.write((avatarUrl + "\r\n").getBytes());
-
-			outputStream.write(("--" + boundary + "\r\n").getBytes());
-			outputStream.write(("Content-Disposition: form-data; name=\"file\"; filename=\"" + file.getName() + "\"\r\n").getBytes());
-			outputStream.write("Content-Type: image/png\r\n\r\n".getBytes());
-			outputStream.write(fileBytes);
-			outputStream.write(("\r\n--" + boundary + "--\r\n").getBytes());
-
-			try (HttpClient httpClient = HttpClient.newHttpClient()) {
-				HttpRequest request = HttpRequest.newBuilder()
-						.uri(new URI(webhookUrl))
-						.header("Content-Type", "multipart/form-data; boundary=" + boundary)
-						.POST(HttpRequest.BodyPublishers.ofByteArray(outputStream.toByteArray()))
-						.build();
-
-				HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-
-				if (response.statusCode() == 200) {
-					MinecraftClient.getInstance().execute(() -> {
-						MinecraftClient mcClient = MinecraftClient.getInstance();
-						if (mcClient.player != null) {
-							mcClient.player.sendMessage(Text.translatable("success.screenshot_sender.screenshot_sent"), false);
-						}
-					});
-					return true;
-				} else {
-					LOGGER.error("Discord webhook returned status code: {} with body: {}", response.statusCode(), response.body());
-					MinecraftClient.getInstance().execute(() -> {
-						MinecraftClient mcClient = MinecraftClient.getInstance();
-						if (mcClient.player != null) {
-							mcClient.player.sendMessage(Text.translatable("error.screenshot_sender.invalid_token"), false);
-						}
-					});
-					return false;
-				}
-			}
-
-		} catch (IOException | InterruptedException | URISyntaxException e) {
-			LOGGER.error("Error sending screenshot to Discord", e);
-			return false;
 		}
 	}
 }

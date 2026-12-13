@@ -13,25 +13,21 @@
 	},
 	"license": "MIT",
 	"icon": "assets/screenshot-sender/icon.png",
-	"environment": "*",
+	"environment": "client",
 	"entrypoints": {
 		"client": [
 			"com.jstn9.ScreenshotSender"
 		],
-		"modmenu": [ "com.jstn9.ScreenshotSenderModMenuIntegration" ]
+		"modmenu": [
+			"com.jstn9.ScreenshotSenderModMenuIntegration"
+		]
 	},
-	"mixins": [
-		"screenshot-sender.mixins.json"
-	],
 	"depends": {
 		"fabricloader": ">=0.15.8",
-		"minecraft": ">=1.21",
-		"java": ">=17",
+		"minecraft": ">=1.21 <=1.21.11",
+		"java": ">=21",
 		"fabric-api": "*",
 		"cloth-config": "*",
 		"modmenu": "*"
-	},
-	"suggests": {
-		"another-mod": "*"
 	}
 }

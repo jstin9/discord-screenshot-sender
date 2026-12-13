@@ -28,9 +28,7 @@ public class ScreenshotSenderModMenuIntegration implements ModMenuApi {
         general.addEntry(entryBuilder
                 .startStrField(Text.translatable("config.screenshot_sender.discord_token"), config.getDiscordTokenURL())
                 .setDefaultValue("")
-                .setSaveConsumer(newValue -> {
-                    config.setDiscordTokenURL(newValue);
-                })
+                .setSaveConsumer(config::setDiscordTokenURL)
                 .setTooltip(Text.translatable("config.screenshot_sender.discord_token.tooltip"))
                 .build()
         );
