@@ -80,16 +80,17 @@ public class ScreenshotSender implements ClientModInitializer {
 
 				File screenshotDir = new File(client.runDirectory, "screenshots");
 				String playerName = client.getSession().getUsername();
+				UUID playerUuid = client.getSession().getUuidOrNull();
 				long triggerTime = System.currentTimeMillis();
 
-				CompletableFuture.runAsync(() -> handleScreenshotAsync(screenshotDir, playerName, triggerTime));
+				CompletableFuture.runAsync(() -> handleScreenshotAsync(screenshotDir, playerName, playerUuid, triggerTime));
 			}
 
 			wasF2PressedLastTick = isF2Pressed;
 		});
 	}
 
-	private void handleScreenshotAsync(File screenshotDir, String playerName, long triggerTime) {
+	private void handleScreenshotAsync(File screenshotDir, String playerName, UUID playerUuid, long triggerTime) {
 		ScreenshotSenderConfig config = ScreenshotSenderConfig.getInstance();
 		String webhookUrl = config.getDiscordTokenURL().trim();
 
@@ -112,7 +113,7 @@ public class ScreenshotSender implements ClientModInitializer {
 			return;
 		}
 
-		if (sendFileToDiscord(webhookUri, playerName, ready)) {
+		if (sendFileToDiscord(webhookUri, playerName, playerUuid, ready)) {
 			if (config.isDeleteScreenshotAfterSending()) {
 				deleteScreenshot(ready.file());
 			}
@@ -206,10 +207,17 @@ public class ScreenshotSender implements ClientModInitializer {
 		}
 	}
 
-	private boolean sendFileToDiscord(URI webhookUri, String playerName, ReadyScreenshot screenshot) {
+	private static String buildAvatarUrl(String playerName, UUID playerUuid) {
+		if (playerUuid != null && playerUuid.version() == 4) {
+			return "https://crafthead.net/helm/" + playerUuid.toString().replace("-", "") + "/100";
+		}
+		String encodedName = URLEncoder.encode(playerName, StandardCharsets.UTF_8);
+		return "https://crafthead.net/helm/" + encodedName + "/100";
+	}
+
+	private boolean sendFileToDiscord(URI webhookUri, String playerName, UUID playerUuid, ReadyScreenshot screenshot) {
 		try {
-			String encodedName = URLEncoder.encode(playerName, StandardCharsets.UTF_8);
-			String avatarUrl = "https://mineskin.eu/helm/" + encodedName + "/100.png";
+			String avatarUrl = buildAvatarUrl(playerName, playerUuid);
 			String safeFileName = screenshot.file().getName().replace("\"", "_");
 			String boundary = "----DiscordScreenshotSender-" + UUID.randomUUID();
 
