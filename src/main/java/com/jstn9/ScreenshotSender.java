@@ -2,8 +2,8 @@ package com.jstn9;
 
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
-import net.minecraft.client.MinecraftClient;
-import net.minecraft.text.Text;
+import net.minecraft.client.Minecraft;
+import net.minecraft.network.chat.Component;
 import org.lwjgl.glfw.GLFW;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -71,15 +71,15 @@ public class ScreenshotSender implements ClientModInitializer {
 			}
 
 			boolean isF2Pressed = GLFW.glfwGetKey(
-					client.getWindow().getHandle(),
+					client.getWindow().handle(),
 					GLFW.GLFW_KEY_F2
 			) == GLFW.GLFW_PRESS;
 
 			if (isF2Pressed && !wasF2PressedLastTick) {
 				LOGGER.debug("F2 pressed. Waiting for Minecraft to finish writing screenshot...");
 
-				File screenshotDir = new File(client.runDirectory, "screenshots");
-				String playerName = client.getSession().getUsername();
+				File screenshotDir = new File(client.gameDirectory, "screenshots");
+				String playerName = client.getUser().getName();
 				long triggerTime = System.currentTimeMillis();
 
 				CompletableFuture.runAsync(() -> handleScreenshotAsync(screenshotDir, playerName, triggerTime));
@@ -260,10 +260,10 @@ public class ScreenshotSender implements ClientModInitializer {
 	}
 
 	private static void notifyPlayer(String translationKey) {
-		MinecraftClient.getInstance().execute(() -> {
-			MinecraftClient mcClient = MinecraftClient.getInstance();
+		Minecraft.getInstance().execute(() -> {
+			Minecraft mcClient = Minecraft.getInstance();
 			if (mcClient.player != null) {
-				mcClient.player.sendMessage(Text.translatable(translationKey), false);
+				mcClient.player.sendSystemMessage(Component.translatable(translationKey));
 			}
 		});
 	}
