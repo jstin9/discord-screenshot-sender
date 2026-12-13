@@ -1,16 +1,20 @@
 package com.jstn9;
 
+import com.mojang.blaze3d.platform.InputConstants;
+import com.mojang.blaze3d.platform.Window;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
-import org.lwjgl.glfw.GLFW;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -56,27 +60,27 @@ public class ScreenshotSender implements ClientModInitializer {
 			})
 	);
 
-	private boolean wasF2PressedLastTick = false;
+	private KeyDownChecker keyDownChecker;
+	private boolean wasScreenshotKeyPressedLastTick = false;
+
+	@FunctionalInterface
+	private interface KeyDownChecker {
+		boolean isDown(Window window, int keyCode);
+	}
 
 	private record ReadyScreenshot(File file, byte[] bytes) {
 	}
 
 	@Override
 	public void onInitializeClient() {
+		this.keyDownChecker = resolveKeyDownChecker();
 		LOGGER.info("Discord Screenshot Sender initialized");
 
 		ClientTickEvents.END_CLIENT_TICK.register(client -> {
-			if (client.getWindow() == null) {
-				return;
-			}
+			boolean isPressed = isScreenshotKeyPressed(client);
 
-			boolean isF2Pressed = GLFW.glfwGetKey(
-					client.getWindow().handle(),
-					GLFW.GLFW_KEY_F2
-			) == GLFW.GLFW_PRESS;
-
-			if (isF2Pressed && !wasF2PressedLastTick) {
-				LOGGER.debug("F2 pressed. Waiting for Minecraft to finish writing screenshot...");
+			if (isPressed && !wasScreenshotKeyPressedLastTick) {
+				LOGGER.debug("Screenshot key pressed. Waiting for Minecraft to finish writing screenshot...");
 
 				File screenshotDir = new File(client.gameDirectory, "screenshots");
 				String playerName = client.getUser().getName();
@@ -85,8 +89,69 @@ public class ScreenshotSender implements ClientModInitializer {
 				CompletableFuture.runAsync(() -> handleScreenshotAsync(screenshotDir, playerName, triggerTime));
 			}
 
-			wasF2PressedLastTick = isF2Pressed;
+			wasScreenshotKeyPressedLastTick = isPressed;
 		});
+	}
+
+	private boolean isScreenshotKeyPressed(Minecraft client) {
+		if (client.getWindow() == null || client.options == null || client.options.keyScreenshot == null) {
+			return false;
+		}
+		if (client.options.keyScreenshot.isUnbound()) {
+			return false;
+		}
+
+		InputConstants.Key key = InputConstants.getKey(client.options.keyScreenshot.saveString());
+		if (key.getType() == InputConstants.Type.MOUSE) {
+			return client.options.keyScreenshot.isDown();
+		}
+		if ("SCANCODE".equals(key.getType().name())) {
+			return client.options.keyScreenshot.isDown();
+		}
+
+		int keyCode = key.getValue();
+		if (keyCode < 0) {
+			return false;
+		}
+		return keyDownChecker.isDown(client.getWindow(), keyCode);
+	}
+
+	private static KeyDownChecker resolveKeyDownChecker() {
+		MethodHandles.Lookup lookup = MethodHandles.publicLookup();
+		try {
+			// Minecraft 26.3+ (SDL): InputConstants.isKeyDown(int)
+			MethodHandle sdlHandle = lookup.findStatic(
+					InputConstants.class,
+					"isKeyDown",
+					MethodType.methodType(boolean.class, int.class)
+			);
+			return (window, keyCode) -> {
+				try {
+					return (boolean) sdlHandle.invokeExact(keyCode);
+				} catch (Throwable t) {
+					return false;
+				}
+			};
+		} catch (NoSuchMethodException | IllegalAccessException ignored) {
+		}
+
+		try {
+			// Minecraft 26.1 - 26.2 (GLFW): InputConstants.isKeyDown(Window, int)
+			MethodHandle glfwHandle = lookup.findStatic(
+					InputConstants.class,
+					"isKeyDown",
+					MethodType.methodType(boolean.class, Window.class, int.class)
+			);
+			return (window, keyCode) -> {
+				try {
+					return (boolean) glfwHandle.invokeExact(window, keyCode);
+				} catch (Throwable t) {
+					return false;
+				}
+			};
+		} catch (NoSuchMethodException | IllegalAccessException e) {
+			throw new IllegalStateException("Unsupported InputConstants.isKeyDown signature", e);
+		}
 	}
 
 	private void handleScreenshotAsync(File screenshotDir, String playerName, long triggerTime) {
